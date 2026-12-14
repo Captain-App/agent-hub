@@ -601,3 +601,60 @@ describe("Session message origins", () => {
     for (const socket of sockets) socket.close();
   });
 });
+
+describe("Support lease safety", () => {
+  it("rejects a busy thread and resumes the model on expiry or a second device", async () => {
+    testProvider.reset();
+    testProvider.addResponses("Original answer", "After expiry", "On tablet");
+    const { agentStub } = await spawnAgent("support-isolation");
+    const sockets: WebSocket[] = [];
+    for (const id of ["mobile", "tablet"]) {
+      const res = await agentStub.fetch(new Request("http://do/?client_protocol=2&client_session_id=" + id, {
+        headers: { Upgrade: "websocket", "X-Hub-Verified-User": "owner" },
+      }));
+      res.webSocket!.accept();
+      sockets.push(res.webSocket!);
+    }
+    const support = (extra: object) => agentStub.fetch(new Request("http://do/action", {
+      method: "POST", headers: { "X-Hub-Support-Operator": "operator" },
+      body: JSON.stringify({ type: "supportChat", clientSessionId: "mobile", ...extra }),
+    }));
+    const send = (session: string, messageId: string) => agentStub.fetch(new Request("http://do/invoke", {
+      method: "POST", headers: { "X-Hub-Verified-User": "owner" },
+      body: JSON.stringify({ origin: { clientSessionId: session, messageId }, messages: [{ role: "user", content: messageId }] }),
+    }));
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const original = testProvider.invoke.bind(testProvider);
+    const spy = vi.spyOn(testProvider, "invoke").mockImplementation(async (...args) => {
+      await gate;
+      return original(...args);
+    });
+    try {
+      expect(await (await send("mobile", "first")).json()).toMatchObject({status: "running"});
+      expect((await support({ op: "join" })).status).toBe(409);
+      release();
+      await waitForStatus(agentStub, "completed");
+      const lease = await (await support({ op: "join" })).json<{leaseId: string; expiresAt: number}>();
+      expect(lease.leaseId).toBeTruthy();
+      const clock = vi.spyOn(Date, "now").mockReturnValue(lease.expiresAt + 100);
+      try {
+        expect((await support({ op: "read", leaseId: lease.leaseId })).status).toBe(409);
+      } finally {
+        clock.mockRestore();
+      }
+      await send("mobile", "second");
+      await waitForStatus(agentStub, "completed");
+      const next = await (await support({ op: "join" })).json<{leaseId: string}>();
+      expect(next.leaseId).toBeTruthy();
+      await send("tablet", "third");
+      await waitForStatus(agentStub, "completed");
+      expect((await support({ op: "read", leaseId: next.leaseId })).status).toBe(409);
+      expect(testProvider.requests).toHaveLength(3);
+    } finally {
+      release();
+      spy.mockRestore();
+      for (const socket of sockets) socket.close();
+    }
+  });
+});

@@ -40,6 +40,7 @@ export const SECRET_CALLABLE_ACTIONS: ReadonlySet<string> = new Set([
  * them, even on the caller's own agent.
  */
 export const GOD_ONLY_ACTIONS: ReadonlySet<string> = new Set([
+  "supportChat",
   "readClientDiagnostics",
   "readClientTelemetry",
   "readClientContext",

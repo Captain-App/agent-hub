@@ -165,6 +165,16 @@ type AgentEventData = {
     };
 };
 
+interface SupportLease {
+    id: string;
+    operator: string;
+    userId: string;
+    session: string;
+    expires: number;
+    start: number;
+    replies: string[];
+}
+
 type ContextCheckpoint = {
     id: number;
     summary: string;
@@ -248,6 +258,7 @@ type Info = {
     activeOrigin?: MessageOrigin;
     queuedInvocations?: InvokeBody[];
     acceptedMessageIds?: string[];
+    support?: SupportLease;
 };
 type ClientConnectionState = {
     userId?: string;
@@ -269,6 +280,11 @@ declare abstract class HubAgent<Env extends AgentEnv = AgentEnv> extends Agent<E
     /** WebSocket connection to Agency for event relay during active runs */
     private _agencyWs;
     private _agencyWsConnecting;
+    private readonly support;
+    private runningSteps;
+    expireSupportChat({ id }: {
+        id: string;
+    }): Promise<void>;
     readonly info: Info;
     readonly runState: RunState;
     /** Open-typed persisted metadata, accessible to all plugins */

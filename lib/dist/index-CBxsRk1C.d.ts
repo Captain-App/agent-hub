@@ -1,4 +1,4 @@
-import { d as AgentPlugin } from './types-FtpqDawy.js';
+import { d as AgentPlugin } from './types-BZOEUWP0.js';
 
 /**
  * Resolves `$VAR_NAME` patterns in tool arguments using agent vars.

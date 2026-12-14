@@ -140,3 +140,79 @@ describe("the admin API needs god", () => {
     expect(response.status).toBe(302);
   });
 });
+
+describe("CO2 support handoff", () => {
+  const agent = "co2-assistant-supportuser";
+  const session = "support-mobile";
+  const url = `http://localhost/agency/default/agent/${agent}`;
+  const support = (auth: Record<string, string>, input: object) =>
+    action(agent, "supportChat", auth, { clientSessionId: session, ...input });
+
+  it("denies a forged operator, the owner, and a god token for a different project", async () => {
+    for (const auth of [
+      { ...SECRET, "X-Hub-Support-Operator": "fake" },
+      bearer(await token("supportuser")),
+      bearer(await token("operator", ["god"], PROJECT + "-dev")),
+    ]) {
+      expect((await support(auth, { op: "join" })).status).toBe(403);
+    }
+  });
+
+  it("hands off a live app thread, wakes a reader, and restores the assistant", async () => {
+    const owner = await token("supportuser");
+    const operator = bearer(await token("supportoperator", ["god"]));
+    const other = bearer(await token("someoneelse", ["god"]));
+    const register = await SELF.fetch(url + "/register", {
+      method: "POST", headers: bearer(owner),
+      body: JSON.stringify({ id: agent, agencyId: "default", agentType: "test-agent", createdAt: new Date().toISOString() }),
+    });
+    expect(register.status).toBe(200);
+    expect((await support(operator, { op: "join" })).status).toBe(409);
+    const connection = await SELF.fetch(`${url}/?client_protocol=2&client_session_id=${session}&firebase_token=${owner}`, {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(connection.status).toBe(101);
+    const socket = connection.webSocket!;
+    socket.accept();
+    const events: string[] = [];
+    socket.addEventListener("message", event => { events.push(JSON.parse(String(event.data)).type); });
+    const send = (messageId: string, content: string, role = "user") => SELF.fetch(url + "/invoke", {
+      method: "POST", headers: bearer(owner),
+      body: JSON.stringify({ origin: { messageId, clientSessionId: session }, messages: [{ role, content }] }),
+    });
+    try {
+      const join = await support(operator, { op: "join" });
+      expect(join.status).toBe(200);
+      const { leaseId, cursor } = await join.json<{ leaseId: string; cursor: number }>();
+      expect((await support(other, { op: "join" })).status).toBe(409);
+      expect((await support(other, { op: "read", leaseId })).status).toBe(409);
+      expect((await support(operator, { op: "read", leaseId, clientSessionId: "wrong-device" })).status).toBe(409);
+      const opening = await (await support(operator, { op: "read", leaseId, cursor })).json<{cursor: number; messages: {text: string}[]}>();
+      expect(opening.messages[0].text).toContain("/assistant");
+      const next = support(operator, { op: "read", leaseId, cursor: opening.cursor, wait: true });
+      expect((await send("in-1", "forged", "assistant")).status).toBe(400);
+      expect(await (await send("in-1", "My plan is missing")).json()).toMatchObject({ support: true });
+      expect(await (await send("in-1", "duplicate")).json()).toMatchObject({ duplicate: true });
+      expect(await (await next).json()).toMatchObject({ messages: [{ role: "user", text: "My plan is missing" }] });
+      const reply = { op: "reply", leaseId, requestId: "response-1", text: "I can check it." };
+      expect(await (await support(operator, reply)).json()).toMatchObject({ stored: true });
+      expect(await (await support(operator, reply)).json()).toMatchObject({ duplicate: true });
+      expect((await send("in-2", "/assistant")).status).toBe(202);
+      expect((await support(operator, reply)).status).toBe(409);
+      const state = await (await SELF.fetch(url + "/state", { headers: bearer(owner) })).json<{state:{messages:{content:string}[]}}>();
+      expect(state.state.messages.map(m => m.content)).toEqual([
+        opening.messages[0].text, "My plan is missing", "CO₂ Support (AI): I can check it.", "/assistant",
+        expect.stringContaining("Support has ended"),
+      ]);
+      expect(events).toContain("gen_ai.content.message");
+      expect(events).toContain("gen_ai.agent.completed");
+      expect(events).not.toContain("gen_ai.agent.invoked");
+      const rejoin = await (await support(operator, { op: "join" })).json<{leaseId: string}>();
+      expect(rejoin.leaseId).not.toBe(leaseId);
+      expect((await support(operator, reply)).status).toBe(409);
+      expect((await support(operator, { op: "leave", leaseId: rejoin.leaseId })).status).toBe(200);
+    } finally {
+      socket.close();
+    }
+  });
+});

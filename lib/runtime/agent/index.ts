@@ -16,6 +16,7 @@ import type {
 } from "../types";
 import { Agent, type AgentContext, type Connection, getAgentByName } from "agents";
 import { type AgentEvent, AgentEventType } from "../events";
+import { SupportChat, type SupportLease } from "./support-chat";
 import { Store } from "./store";
 import { PersistedObject } from "../persisted";
 import { AgentFileSystem } from "../fs";
@@ -39,6 +40,7 @@ export type Info = {
   activeOrigin?: MessageOrigin;
   queuedInvocations?: InvokeBody[];
   acceptedMessageIds?: string[];
+  support?: SupportLease;
 };
 
 export type ClientConnectionState = {
@@ -79,6 +81,13 @@ export abstract class HubAgent<
   private _agencyWsConnecting = false;
 
   // State
+  private readonly support = new SupportChat(this);
+  private runningSteps = 0;
+
+  async expireSupportChat({ id }: { id: string }) {
+    this.support.expire(id);
+  }
+
   readonly info: Info;
   readonly runState: RunState;
   /** Open-typed persisted metadata, accessible to all plugins */
@@ -321,7 +330,7 @@ export abstract class HubAgent<
   async ensureScheduled() {
     if (this.runState.status !== "running") return;
     const schedules = this.getSchedules();
-    if (!schedules.length) await this.scheduleStep();
+    if (!schedules.some(s => s.callback === "run")) await this.scheduleStep();
   }
 
   async registerThread(req: Request) {
@@ -367,7 +376,12 @@ export abstract class HubAgent<
         }
         body.origin = { ...body.origin, userId };
         if (this.info.acceptedMessageIds?.includes(messageId)) return Response.json({ status: this.runState.status, duplicate: true }, { status: 202 });
-        this.info.acceptedMessageIds = [...(this.info.acceptedMessageIds ?? []), messageId].slice(-200);
+        if (this.support.matches(body.origin) && (body.messages?.length !== 1 ||
+            body.messages[0]?.role !== "user" ||
+            (typeof body.messages[0].content !== "string" && !body.attachments?.length) ||
+            body.files || typeof messageId !== "string")) {
+          return Response.json({ error: "Expected one user message" }, { status: 400 });
+        }
         body.messages = body.messages?.map(message => ({ ...message, origin: body.origin }));
       }
 
@@ -419,6 +433,11 @@ export abstract class HubAgent<
         }
       }
 
+      if (body.origin) {
+        this.info.acceptedMessageIds = [...(this.info.acceptedMessageIds ?? []), body.origin.messageId].slice(-200);
+      }
+      const supportResponse = this.support.receive(body);
+      if (supportResponse) return supportResponse;
       const runState = this.runState;
       if (["running", "paused"].includes(runState.status)) {
         this.info.queuedInvocations = [...(this.info.queuedInvocations ?? []), body];
@@ -440,6 +459,7 @@ export abstract class HubAgent<
   protected _pluginsInitialized = false;
 
   async run() {
+    this.runningSteps++;
     try {
       if (this.runState.status !== "running") return;
 
@@ -581,6 +601,7 @@ export abstract class HubAgent<
       // Disconnect from Agency WebSocket - run errored
       this.disconnectFromAgency();
     } finally {
+      this.runningSteps--;
       await this.advanceQueuedInvocation();
     }
   }
@@ -590,6 +611,10 @@ export abstract class HubAgent<
       type: string;
       payload: object;
     }>();
+
+    if (type === "supportChat") {
+      return this.support.action(req.headers.get("X-Hub-Support-Operator"), payload, this.runningSteps > 0);
+    }
 
     // Core actions available to all agents
     if (type === "cancel") {

@@ -1105,6 +1105,7 @@ Rules:
       // Firebase handshake/invoke path below can populate them.
       const headers = new Headers(req.headers);
       headers.delete("X-Hub-Verified-User");
+      headers.delete("X-Hub-Support-Operator");
       req = new Request(req, { headers });
       const agentMatch = url.pathname.match(/^\/agency\/[^/]+\/agent\/([^/]+)(?:\/(.*))?$/);
       const isSessionSocket = req.headers.get("Upgrade")?.toLowerCase() === "websocket" && url.searchParams.get("client_protocol") === "2";
@@ -1143,6 +1144,14 @@ Rules:
         if (!mayCallAction(body?.type, agentMatch![1], claims,
             expectedFirebaseProject(url.hostname))) {
           return withCors(new Response("Forbidden", { status: 403 }));
+        }
+        if (body?.type === "supportChat") {
+          if (req.method !== "POST" || !agentMatch![1].startsWith("co2-assistant-") ||
+              !isGod(claims, expectedFirebaseProject(url.hostname)) || !claims?.sub) {
+            return withCors(new Response("Forbidden", { status: 403 }));
+          }
+          headers.set("X-Hub-Support-Operator", claims.sub);
+          req = new Request(req, { headers });
         }
       }
 
