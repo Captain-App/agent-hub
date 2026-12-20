@@ -226,6 +226,14 @@ export abstract class HubAgent<
     if (typeof message !== "string" || !connection.state?.userId || !connection.state.clientSessionId) return;
     let body: { type?: string; payload?: unknown; data?: { currentRoute?: unknown } };
     try { body = JSON.parse(message); } catch { return; }
+    if (!body || typeof body !== "object") return;
+    if (body.type === "ping") {
+      // Reply only to this socket so a heartbeat never enters the chat stream.
+      if (connection.state.clientProtocol === 2 && Object.keys(body).length === 1) {
+        connection.send(JSON.stringify({ type: "pong" }));
+      }
+      return;
+    }
     if (body.type === "CLIENT_CONTEXT_CHANGED") {
       const route = body.data?.currentRoute;
       if (typeof route === "string" && route.length <= 4096) connection.setState({ ...connection.state, currentRoute: route });

@@ -141,6 +141,76 @@ describe("the admin API needs god", () => {
   });
 });
 
+describe("CO2 app heartbeat", () => {
+  const agent = "co2-assistant-heartbeat";
+  const url = `http://localhost/agency/default/agent/${agent}`;
+  const ping = '{"type":"ping"}';
+
+  it("keeps the existing owner check on session upgrades", async () => {
+    const response = await SELF.fetch(`${url}/?client_protocol=2&client_session_id=tablet&firebase_token=${await token("someoneelse")}`, {
+      headers: { Upgrade: "websocket" },
+    });
+    expect(response.status).toBe(403);
+  });
+
+  it("answers only a plain heartbeat on the socket that sent it", async () => {
+    const owner = await token("heartbeat");
+    const register = await SELF.fetch(url + "/register", {
+      method: "POST", headers: bearer(owner),
+      body: JSON.stringify({ id: agent, agencyId: "default", agentType: "test-agent", createdAt: new Date().toISOString() }),
+    });
+    expect(register.status).toBe(200);
+
+    const sockets: WebSocket[] = [];
+    async function connect(session: string) {
+      const res = await SELF.fetch(`${url}/?client_protocol=2&client_session_id=${session}&firebase_token=${owner}`, {
+        headers: { Upgrade: "websocket" },
+      });
+      expect(res.status).toBe(101);
+      const socket = res.webSocket!;
+      sockets.push(socket);
+      const events: unknown[] = [];
+      socket.addEventListener("message", event => {
+        const body = JSON.parse(String(event.data));
+        if (body.type === "CLIENT_SESSION_READY" || body.type === "pong") events.push(body);
+      });
+      socket.accept();
+      await expect.poll(() => events[0]).toEqual({
+        type: "CLIENT_SESSION_READY", data: { clientSessionId: session || undefined, clientProtocol: 2 },
+      });
+      events.length = 0;
+      return { socket, events };
+    }
+
+    try {
+      const tablet = await connect("tablet");
+      const browser = await connect("browser");
+      const pong = { type: "pong" };
+      for (let i = 0; i < 4; ++i) tablet.socket.send(ping);
+      await expect.poll(() => tablet.events).toEqual([pong, pong, pong, pong]);
+      expect(browser.events).toEqual([]);
+
+      const unbound = await connect("");
+      unbound.socket.send(ping);
+      tablet.socket.send('{"type":"ping","payload":"unexpected"}');
+      tablet.socket.send('{"type":"ping"');
+      tablet.socket.send("null");
+      tablet.socket.send(new TextEncoder().encode(ping));
+      tablet.socket.send('{"type":"CLIENT_CONTEXT_CHANGED","data":{"currentRoute":"/map"}}');
+      // A valid frame after the rejected ones proves the socket still works.
+      tablet.socket.send(ping);
+      browser.socket.send(ping);
+      await expect.poll(() => tablet.events).toEqual([pong, pong, pong, pong, pong]);
+      await expect.poll(() => browser.events).toEqual([pong]);
+      expect(unbound.events).toEqual([]);
+      const state = await (await SELF.fetch(url + "/state", { headers: bearer(owner) })).json<{ state: { messages: unknown[] } }>();
+      expect(state.state.messages).toEqual([]);
+    } finally {
+      for (const socket of sockets) socket.close();
+    }
+  });
+});
+
 describe("CO2 support handoff", () => {
   const agent = "co2-assistant-supportuser";
   const session = "support-mobile";
