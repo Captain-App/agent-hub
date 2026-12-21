@@ -204,6 +204,8 @@ export abstract class HubAgent<
       connection.send(JSON.stringify({ type: "CLIENT_SESSION_READY", data: {
         clientSessionId: connectionState.clientSessionId, clientProtocol: 2,
       } }));
+      const data = this.support.stateFor(connectionState);
+      if (data) connection.send(JSON.stringify({ type: "CO2_SUPPORT_CHAT", data }));
     }
   }
 

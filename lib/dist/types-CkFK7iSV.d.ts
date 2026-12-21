@@ -170,7 +170,9 @@ interface SupportLease {
     operator: string;
     userId: string;
     session: string;
-    expires: number;
+    expires: number | null;
+    ordinal?: number;
+    sequence?: number;
     start: number;
     replies: string[];
 }

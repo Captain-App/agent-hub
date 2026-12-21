@@ -1,4 +1,4 @@
-import type { HubAgent } from "./index";
+import type { HubAgent, ClientConnectionState } from "./index";
 import { AgentEventType } from "../events";
 import type { InvokeBody, MessageOrigin } from "../types";
 
@@ -7,13 +7,21 @@ export interface SupportLease {
   operator: string;
   userId: string;
   session: string;
-  expires: number;
+  expires: number | null;
+  ordinal?: number;
+  sequence?: number;
   start: number;
   replies: string[];
 }
 
 const reject = (error: string, status = 409) => Response.json({ error }, { status });
 const validId = (v: unknown): v is string => typeof v === "string" && /^[a-zA-Z0-9_-]{6,128}$/.test(v);
+function supportsPersistent(c: ClientConnectionState) {
+  return c.clientKind === "app" && c.clientProtocol === 2 &&
+    (c.clientPlatform === "ios" || c.clientPlatform === "android") &&
+    /^\d+\.\d+\.\d+\+\d+$/.test(c.appVersion ?? "") &&
+    Number(c.appVersion!.split("+")[1]) >= 1621;
+}
 const lifetime = 5 * 60_000;
 
 // The agent owns a shared conversation. A support lease is narrower: another
@@ -24,7 +32,7 @@ export class SupportChat {
 
   private get lease() {
     const lease = this.agent.info.support;
-    if (lease && lease.expires <= Date.now()) {
+    if (lease && lease.expires !== null && lease.expires <= Date.now()) {
       this.close(lease);
       return undefined;
     }
@@ -32,7 +40,7 @@ export class SupportChat {
   }
 
   expire(id: string) {
-    if (this.agent.info.support?.id === id) this.close(this.agent.info.support);
+    if (this.agent.info.support?.id === id && this.agent.info.support.expires !== null) this.close(this.agent.info.support);
   }
 
   private write(text: string) {
@@ -40,14 +48,44 @@ export class SupportChat {
     this.agent.store.add({ role: "assistant", content });
     // CO₂ reloads persisted history on CONTENT_MESSAGE. Keep support text
     // out of the agency-wide event stream.
+    const live = this.agent.info.support;
+    if (live?.expires === null) {
+      this.agent.info.support = { ...live, sequence: this.agent.store.getMaxMessageSeq() };
+    }
     this.agent.emit(AgentEventType.CONTENT_MESSAGE, { support: true });
     this.wake?.();
   }
 
   private close(lease: SupportLease) {
     this.agent.info.support = undefined;
+    if (lease.expires === null) this.signal(lease.userId, lease.session, lease.start);
     this.write("Support has ended. The regular assistant is available again.");
     console.info("support ended", this.agent.info.threadId, lease.operator);
+  }
+
+  // A reconnect refreshes only the same verified app session, without copying chat content.
+  stateFor(c: ClientConnectionState) {
+    if (!c.userId || !c.clientSessionId || !supportsPersistent(c)) return;
+    const lease = this.lease;
+    const address = { clientSessionId: c.clientSessionId, version: c.appVersion, mode: "persistent" };
+    if (lease?.expires !== null || lease.userId !== c.userId || lease.session !== c.clientSessionId) {
+      return { ...address, inactive: true };
+    }
+    const seq = lease.sequence;
+    if (!seq) return;
+    const [last] = this.agent.store.getMessagesInRange(seq, seq);
+    if (!last?.ts || last.role !== "assistant") return;
+    return { ...address, resumed: true, cursor: lease.start, expires: null, sequence: seq,
+      storedAt: last.ts, ordinal: lease.ordinal ?? 0 };
+  }
+
+  private signal(user: string, session: string, ended?: number) {
+    const rows = this.agent.clientSessions().filter(c => c.clientSessionId === session);
+    if (rows.length !== 1 || rows[0]!.userId !== user || !supportsPersistent(rows[0]!)) return;
+    const data = ended === undefined ? this.stateFor(rows[0]!) :
+      { clientSessionId: session, version: rows[0]!.appVersion, mode: "persistent",
+        cursor: ended, expires: null, ended: true };
+    if (data) this.agent.sendToClientSession(session, JSON.stringify({type:"CO2_SUPPORT_CHAT", data}), user);
   }
 
   matches(origin: MessageOrigin) {
@@ -57,6 +95,21 @@ export class SupportChat {
 
   receive(body: InvokeBody): Response | undefined {
     const lease = this.lease;
+    const input = body.messages?.[0];
+    const end = input?.role === "user" && typeof input.content === "string"
+      ? /^\/assistant (\d+)$/.exec(input.content.trim()) : null;
+    if (end && body.origin) {
+      const { userId, clientSessionId } = body.origin;
+      if (!userId || !clientSessionId) return reject("Session required", 400);
+      if (lease?.expires === null && lease.userId === userId && lease.session === clientSessionId &&
+          String(lease.start) === end[1]) {
+        this.close(lease);
+      } else {
+        this.signal(userId, clientSessionId);
+      }
+      this.agent.emit(AgentEventType.AGENT_COMPLETED, { result: "" });
+      return Response.json({ status: "completed", support: true }, { status: 202 });
+    }
     if (!lease) return;
     if (!body.origin || body.origin.userId !== lease.userId || body.origin.clientSessionId !== lease.session) {
       this.close(lease);
@@ -90,11 +143,18 @@ export class SupportChat {
           a.info.queuedInvocations?.length || a.info.pendingToolCalls?.length) {
         return reject("Thread is busy");
       }
+      const persistent = input.mode === "persistent";
+      if (input.mode !== undefined && !persistent && input.mode !== "temporary") return reject("Unknown mode", 400);
+      if (persistent && !supportsPersistent(connections[0]!)) return reject("Update the app for ongoing support");
       const lease: SupportLease = {
-        id: crypto.randomUUID(), operator, session, userId, expires: Date.now() + lifetime,
+        id: crypto.randomUUID(), operator, session, userId, expires: persistent ? null : Date.now() + lifetime,
         start: a.store.getMaxMessageSeq(), replies: [],
       };
       a.info.support = lease;
+      if (lease.expires === null) {
+        this.write("Codex support is active until you or the operator ends it. Tap End or type /assistant to return to the regular assistant.");
+        return Response.json({ leaseId: lease.id, cursor: lease.start, mode: "persistent", expiresAt: null });
+      }
       this.write("AI-assisted support has joined this chat for up to five minutes. Type /assistant to return sooner.");
       console.info("support joined", a.info.threadId, operator);
       try {
@@ -119,8 +179,9 @@ export class SupportChat {
         return reject("Need a request ID and 1–4000 characters", 400);
       }
       if (current.replies.includes(requestId)) return Response.json({ duplicate: true });
-      if (userId !== current.userId || current.replies.length >= 100) return reject("Session unavailable or reply limit reached");
-      a.info.support = { ...current, replies: [...current.replies, requestId] };
+      if (userId !== current.userId || (current.expires === null ? !supportsPersistent(connections[0]!) : current.replies.length >= 100)) return reject("Session unavailable or reply limit reached");
+      a.info.support = { ...current, ordinal: (current.ordinal ?? current.replies.length) + 1,
+        replies: [...current.replies, requestId].slice(-100) };
       this.write(text.trim());
       console.info("support reply", a.info.threadId, operator, requestId);
       return Response.json({ stored: true });
